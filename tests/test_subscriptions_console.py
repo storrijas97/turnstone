@@ -159,3 +159,19 @@ def test_bridge_error_text() -> None:
     assert console_server._bridge_error_text({"error": {"message": "nope"}}, 400) == "nope"
     assert console_server._bridge_error_text({"error": "flat"}, 400) == "flat"
     assert console_server._bridge_error_text(None, 502) == "bridge returned HTTP 502"
+
+
+def test_capabilities_follow_bridge_metadata(db: SQLiteBackend) -> None:
+    state = _state(db)
+    meta = {
+        "claude-haiku-4-5-20251001": {"id": "claude-haiku-4-5-20251001", "supports_effort": False},
+        "claude-opus-5-5": {"id": "claude-opus-5-5", "supports_effort": True},
+    }
+    created, _ = console_server._create_subscription_definitions(
+        db, state, "claude", list(meta), "admin", "", meta
+    )
+    assert created == ["claude-haiku-4-5-20251001-subscription", "claude-opus-5-5-subscription"]
+    haiku = db.get_model_definition_by_alias("claude-haiku-4-5-20251001-subscription")
+    opus = db.get_model_definition_by_alias("claude-opus-5-5-subscription")
+    assert json.loads(haiku["capabilities"])["supports_effort"] is False
+    assert json.loads(opus["capabilities"])["supports_effort"] is True
