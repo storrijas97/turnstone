@@ -3563,6 +3563,7 @@ const _settingsSectionOrder = [
   "judge",
   "skills",
   "memory",
+  "subscriptions",
 ];
 
 function _settingsSectionLabel(section) {
@@ -3581,6 +3582,7 @@ function _settingsSectionLabel(section) {
     judge: "Judge",
     skills: "Skills",
     memory: "Memory",
+    subscriptions: "Subscriptions",
   };
   return labels[section] || section;
 }
@@ -7305,6 +7307,422 @@ function switchModelsSection(section) {
   }
   const target = document.getElementById(section + "-section");
   if (target) target.style.display = "";
+  if (section === "models-subscriptions") loadSubscriptions(false);
+}
+
+// ---------------------------------------------------------------------------
+// Models > Subscriptions (turnstone-subscription-bridge sidecar)
+// ---------------------------------------------------------------------------
+
+let _subsState = null;
+let _subsLoginPending = false;
+
+function _subsEl(tag, props, children) {
+  const el = document.createElement(tag);
+  if (props) {
+    for (const k in props) {
+      if (k === "style") el.style.cssText = props[k];
+      else if (k === "text") el.textContent = props[k];
+      else if (k.slice(0, 2) === "on")
+        el.addEventListener(k.slice(2), props[k]);
+      else el.setAttribute(k, props[k]);
+    }
+  }
+  (children || []).forEach(function (c) {
+    if (c)
+      el.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+  });
+  return el;
+}
+
+function _subsJson(r) {
+  return r.json().then(function (d) {
+    if (!r.ok) throw new Error((d && d.error) || "Request failed");
+    return d;
+  });
+}
+
+function loadSubscriptions(refresh) {
+  const box = document.getElementById("subs-content");
+  if (!box) return;
+  authFetch("/v1/api/admin/subscriptions" + (refresh ? "?refresh=1" : ""))
+    .then(_subsJson)
+    .then(function (d) {
+      _subsState = d;
+      _renderSubscriptions();
+    })
+    .catch(function (e) {
+      box.replaceChildren(
+        _subsEl("div", { class: "dashboard-empty", text: e.message }),
+      );
+    });
+}
+
+function _subsCard(title, statusText, statusOk, body) {
+  return _subsEl(
+    "div",
+    {
+      style:
+        "border: 1px solid var(--border); border-radius: var(--radius-sm); " +
+        "padding: 12px 14px; margin-bottom: 14px; background: var(--bg-surface)",
+    },
+    [
+      _subsEl(
+        "div",
+        { style: "display: flex; align-items: center; gap: 10px" },
+        [
+          _subsEl("span", {
+            style: "font-weight: 600; color: var(--fg-bright)",
+            text: title,
+          }),
+          _subsEl("span", {
+            style:
+              "font-size: 12px; color: " +
+              (statusOk ? "var(--ok-text, var(--green))" : "var(--fg-dim)"),
+            text: statusText,
+          }),
+        ],
+      ),
+    ].concat(body),
+  );
+}
+
+function _subsModelList(backend, info) {
+  const models = (info && info.models) || [];
+  if (!models.length) {
+    return [
+      _subsEl("div", {
+        class: "label-hint",
+        style: "margin-top: 8px",
+        text: "No models listed yet.",
+      }),
+    ];
+  }
+  const list = _subsEl("div", {
+    style:
+      "display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); " +
+      "gap: 4px 16px; margin-top: 10px",
+  });
+  models.forEach(function (m) {
+    const cb = _subsEl("input", {
+      type: "checkbox",
+      "data-subs-backend": backend,
+      value: m.id,
+    });
+    if (m.alias) {
+      cb.checked = true;
+      cb.disabled = true;
+    }
+    list.appendChild(
+      _subsEl(
+        "label",
+        {
+          style:
+            "display: flex; gap: 8px; align-items: baseline; font-size: 13px",
+        },
+        [
+          cb,
+          _subsEl("span", {}, [
+            _subsEl("span", { text: m.label || m.id }),
+            _subsEl("span", {
+              style:
+                "color: var(--fg-dim); font-family: var(--font-mono); font-size: 11px",
+              text: m.alias ? "  added as " + m.alias : "  " + m.id,
+            }),
+          ]),
+        ],
+      ),
+    );
+  });
+  const allAdded = models.every(function (m) {
+    return m.alias;
+  });
+  return [
+    list,
+    _subsEl("div", { style: "display: flex; gap: 8px; margin-top: 10px" }, [
+      _subsEl("button", {
+        class: "admin-action-btn",
+        text: "Add selected",
+        onclick: function () {
+          const picked = Array.prototype.map.call(
+            document.querySelectorAll(
+              'input[data-subs-backend="' +
+                backend +
+                '"]:checked:not(:disabled)',
+            ),
+            function (el) {
+              return el.value;
+            },
+          );
+          if (!picked.length) {
+            showToast("Tick at least one model first");
+            return;
+          }
+          _subsAddModels(backend, picked);
+        },
+      }),
+      allAdded
+        ? null
+        : _subsEl("button", {
+            class: "admin-action-btn admin-action-btn-ghost",
+            text: "Add all",
+            onclick: function () {
+              _subsAddModels(backend, "all");
+            },
+          }),
+    ]),
+  ];
+}
+
+function _subsAddModels(backend, models) {
+  authFetch("/v1/api/admin/subscriptions/models", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ backend: backend, models: models }),
+  })
+    .then(_subsJson)
+    .then(function (d) {
+      const n = d.created.length;
+      showToast(
+        n
+          ? "Added " +
+              n +
+              " model" +
+              (n === 1 ? "" : "s") +
+              ": " +
+              d.created.join(", ")
+          : "Nothing new to add",
+      );
+      loadSubscriptions(false);
+      if (typeof loadAdminModels === "function") loadAdminModels();
+    })
+    .catch(function (e) {
+      showToast(e.message);
+    });
+}
+
+function _subsChatgptLoginStart() {
+  authFetch("/v1/api/admin/subscriptions/chatgpt/login/start", {
+    method: "POST",
+  })
+    .then(_subsJson)
+    .then(function (d) {
+      _subsLoginPending = true;
+      window.open(d.authorize_url, "_blank", "noopener");
+      _renderSubscriptions();
+    })
+    .catch(function (e) {
+      showToast(e.message);
+    });
+}
+
+function _subsChatgptLoginFinish() {
+  const input = document.getElementById("subs-chatgpt-redirect");
+  const value = input ? input.value.trim() : "";
+  if (!value) {
+    showToast("Paste the address from the browser first");
+    return;
+  }
+  authFetch("/v1/api/admin/subscriptions/chatgpt/login/finish", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ redirect_url: value }),
+  })
+    .then(_subsJson)
+    .then(function (d) {
+      _subsLoginPending = false;
+      showToast(
+        "Signed in to ChatGPT as " +
+          ((d.chatgpt && d.chatgpt.email) || "your account"),
+      );
+      loadSubscriptions(true);
+    })
+    .catch(function (e) {
+      showToast(e.message);
+    });
+}
+
+function _subsChatgptLogout() {
+  if (
+    !confirm(
+      "Sign out of ChatGPT? Models already added stay defined but stop working until you sign in again.",
+    )
+  )
+    return;
+  authFetch("/v1/api/admin/subscriptions/chatgpt/logout", { method: "POST" })
+    .then(_subsJson)
+    .then(function () {
+      showToast("Signed out of ChatGPT");
+      loadSubscriptions(true);
+    })
+    .catch(function (e) {
+      showToast(e.message);
+    });
+}
+
+function _subsSetAutoSync(on) {
+  authFetch(
+    "/v1/api/admin/settings/" + encodeURIComponent("subscriptions.auto_sync"),
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ value: on }),
+    },
+  )
+    .then(_subsJson)
+    .then(function () {
+      showToast(
+        on ? "New subscription models will be added hourly" : "Auto-sync off",
+      );
+    })
+    .catch(function (e) {
+      showToast(e.message);
+      loadSubscriptions(false);
+    });
+}
+
+function _renderSubscriptions() {
+  const box = document.getElementById("subs-content");
+  const d = _subsState;
+  if (!box || !d) return;
+  if (!d.configured) {
+    box.replaceChildren(
+      _subsEl("div", { class: "dashboard-empty" }, [
+        "No subscription bridge is set up. Run the turnstone-subscription-bridge " +
+          "sidecar, then set subscriptions.bridge_url and subscriptions.bridge_api_key " +
+          "in Settings > Subscriptions.",
+      ]),
+    );
+    return;
+  }
+  if (d.error) {
+    box.replaceChildren(
+      _subsEl("div", { class: "dashboard-empty", text: d.error }),
+    );
+    return;
+  }
+  const gpt = d.chatgpt || {};
+  const cl = d.claude || {};
+
+  const gptBody = [];
+  if (gpt.signed_in) {
+    gptBody.push(
+      _subsEl("div", { style: "margin-top: 6px" }, [
+        _subsEl("button", {
+          class: "admin-action-btn admin-action-btn-ghost",
+          text: "Sign out",
+          onclick: _subsChatgptLogout,
+        }),
+      ]),
+    );
+    gptBody.push.apply(gptBody, _subsModelList("chatgpt", gpt));
+  } else {
+    gptBody.push(
+      _subsEl("div", {
+        class: "label-hint",
+        style: "margin-top: 6px",
+        text:
+          "Uses OpenAI's Sign in with ChatGPT for open-source apps. Usage counts " +
+          "against your plan's limits, shared with ChatGPT and Codex. One person's plan: " +
+          "don't share these models with other users.",
+      }),
+      _subsEl("div", { style: "margin-top: 8px" }, [
+        _subsEl("button", {
+          class: "admin-action-btn",
+          text: _subsLoginPending
+            ? "Open sign-in again"
+            : "Sign in with ChatGPT",
+          onclick: _subsChatgptLoginStart,
+        }),
+      ]),
+    );
+    if (_subsLoginPending) {
+      gptBody.push(
+        _subsEl("div", { class: "label-hint", style: "margin-top: 10px" }, [
+          "Approve access in the new tab. The browser then lands on a page that " +
+            "can't load (its address starts with http://127.0.0.1:1455/auth/callback). " +
+            "Copy that whole address and paste it here:",
+        ]),
+        _subsEl("div", { style: "display: flex; gap: 8px; margin-top: 6px" }, [
+          _subsEl("input", {
+            id: "subs-chatgpt-redirect",
+            type: "text",
+            placeholder: "http://127.0.0.1:1455/auth/callback?code=...",
+            autocomplete: "off",
+            spellcheck: "false",
+            style: "flex: 1; font-family: var(--font-mono); font-size: 12px",
+          }),
+          _subsEl("button", {
+            class: "admin-action-btn",
+            text: "Finish sign-in",
+            onclick: _subsChatgptLoginFinish,
+          }),
+        ]),
+      );
+    }
+  }
+
+  const clBody = [];
+  if (cl.signed_in) {
+    clBody.push.apply(clBody, _subsModelList("claude", cl));
+  } else {
+    clBody.push(
+      _subsEl("div", { class: "label-hint", style: "margin-top: 6px" }, [
+        cl.error ? cl.error + ". " : "",
+        "Claude signs in inside Claude Code itself; Anthropic doesn't allow apps " +
+          "to offer a Claude login. On the bridge host, in the bridge's folder, run:",
+      ]),
+      _subsEl("pre", {
+        style:
+          "margin: 8px 0 0; padding: 8px 10px; background: var(--bg); " +
+          "border-radius: var(--radius-sm); font-size: 12px; white-space: pre-wrap",
+        text:
+          cl.login_command ||
+          "docker compose exec -it subbridge claude auth login",
+      }),
+      _subsEl("div", {
+        class: "label-hint",
+        style: "margin-top: 6px",
+        text:
+          "Open the link it prints, sign in with your own Pro/Max account, paste the " +
+          "code back into the terminal, then press Check again.",
+      }),
+    );
+  }
+
+  const gptStatus = gpt.signed_in
+    ? "Signed in as " + (gpt.email || "your account")
+    : "Not signed in";
+  let clStatus = "Not signed in";
+  if (cl.signed_in) {
+    clStatus = "Signed in" + (cl.email ? " as " + cl.email : "");
+    if (cl.subscription_type)
+      clStatus += " (" + cl.subscription_type + " plan)";
+  }
+  const autoSync = _subsEl("input", { type: "checkbox", id: "subs-auto-sync" });
+  autoSync.checked = !!d.auto_sync;
+  autoSync.addEventListener("change", function () {
+    _subsSetAutoSync(autoSync.checked);
+  });
+  box.replaceChildren(
+    _subsCard("ChatGPT plan", gptStatus, gpt.signed_in, gptBody),
+    _subsCard(
+      "Claude subscription (Claude Code)",
+      clStatus,
+      cl.signed_in,
+      clBody,
+    ),
+    _subsEl(
+      "label",
+      {
+        style: "display: flex; gap: 8px; align-items: center; font-size: 13px",
+      },
+      [
+        autoSync,
+        "Add new models automatically (checks hourly; never removes models)",
+      ],
+    ),
+  );
 }
 
 // Arrow key navigation for Models sub-tabs (matches the Judge tab).

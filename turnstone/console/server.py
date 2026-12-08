@@ -6488,9 +6488,13 @@ async def _lifespan(app: Starlette) -> AsyncGenerator[None]:
         if storage
         else None
     )
+    # Subscriptions auto-sync (off unless subscriptions.auto_sync is set).
+    _subscriptions_task = asyncio.create_task(_subscriptions_sync_loop(app)) if storage else None
 
     yield
     # Shutdown
+    if _subscriptions_task is not None:
+        _subscriptions_task.cancel()
     if _secret_refresh_task is not None:
         _secret_refresh_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -15994,6 +15998,361 @@ async def admin_model_reload(request: Request) -> JSONResponse:
     return JSONResponse(payload)
 
 
+# ---------------------------------------------------------------------------
+# Subscriptions: a turnstone-subscription-bridge sidecar serves one person's
+# ChatGPT plan (Responses API) and Claude subscription (Claude Code CLI) as an
+# openai-compatible endpoint. The console only talks to the bridge's admin API:
+# ChatGPT sign-in runs OpenAI's open-source "Sign in with ChatGPT" flow through
+# the bridge; Claude sign-in stays in Claude Code's own terminal flow (Anthropic
+# does not allow apps to offer a Claude.ai login), so the console only reports it.
+# ---------------------------------------------------------------------------
+
+_SUBSCRIPTION_BACKENDS = ("chatgpt", "claude")
+_SUBSCRIPTION_SYNC_INTERVAL_S = 3600
+
+
+def _subscription_settings(app_state: Any) -> tuple[str, str]:
+    """(bridge root URL without trailing slash, bridge API key) from settings."""
+    cs = getattr(app_state, "config_store", None)
+    if cs is None:
+        return "", ""
+    url = str(cs.get("subscriptions.bridge_url") or "").strip().rstrip("/")
+    if url.endswith("/v1"):
+        url = url[:-3]
+    return url, str(cs.get("subscriptions.bridge_api_key") or "").strip()
+
+
+def _bridge_error_text(data: Any, status: int) -> str:
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict):
+            return str(err.get("message") or err)
+        if err:
+            return str(err)
+    return f"bridge returned HTTP {status}"
+
+
+async def _bridge_call(
+    app_state: Any, method: str, path: str, body: Any = None, timeout: float = 30.0
+) -> tuple[int, Any]:
+    """Call the bridge admin API. Returns (status, json); status 0 = not reachable."""
+    url, key = _subscription_settings(app_state)
+    if not url or not key:
+        return 0, {
+            "error": "Set subscriptions.bridge_url and subscriptions.bridge_api_key in Settings"
+        }
+    try:
+        async with httpx2.AsyncClient(timeout=timeout) as client:
+            resp = await client.request(
+                method, url + path, json=body, headers={"Authorization": f"Bearer {key}"}
+            )
+    except Exception as exc:
+        return 0, {"error": f"Subscription bridge unreachable at {url} ({exc.__class__.__name__})"}
+    try:
+        data = resp.json()
+    except (ValueError, RecursionError):
+        data = {"error": resp.text[:300]}
+    return resp.status_code, data
+
+
+def _subscription_alias(backend: str, model: str) -> str:
+    base = re.sub(r"[^a-zA-Z0-9._-]", "-", model)[:48]
+    return f"{base}-chatgpt" if backend == "chatgpt" else f"{base}-subscription"
+
+
+def _subscription_capabilities(backend: str) -> dict[str, Any]:
+    caps: dict[str, Any] = {
+        "supports_effort": True,
+        "supports_vision": True,
+        "supports_web_search": False,
+        "supports_audio_input": False,
+        "supports_speech_synthesis": False,
+        "supports_pro_mode": False,
+        "supports_rerank": False,
+    }
+    if backend == "chatgpt":
+        caps["server_compat"] = {"api_surface": "responses"}
+    return caps
+
+
+def _subscription_existing(storage: Any, base_url: str) -> dict[str, str]:
+    """model id -> alias for definitions already pointing at the bridge."""
+    out: dict[str, str] = {}
+    for m in storage.list_model_definitions():
+        if str(m.get("base_url") or "").rstrip("/") == base_url:
+            out.setdefault(str(m.get("model") or ""), m["alias"])
+    return out
+
+
+def _create_subscription_definitions(
+    storage: Any, app_state: Any, backend: str, models: list[str], audit_uid: str, ip: str
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Create model definitions for *models* (ids the bridge offers). Blocking."""
+    import uuid
+
+    from turnstone.core.audit import record_audit
+
+    url, key = _subscription_settings(app_state)
+    base_url = url + "/v1"
+    cs = getattr(app_state, "config_store", None)
+    context_window = int((cs.get("subscriptions.context_window") if cs else 0) or 0)
+    existing = _subscription_existing(storage, base_url)
+    aliases = {m["alias"] for m in storage.list_model_definitions()}
+    created: list[str] = []
+    skipped: list[dict[str, str]] = []
+    for model in models:
+        if model in existing:
+            skipped.append({"model": model, "reason": f"already added as {existing[model]}"})
+            continue
+        alias = base_alias = _subscription_alias(backend, model)
+        n = 2
+        while alias in aliases:
+            alias = f"{base_alias}-{n}"
+            n += 1
+        if len(alias) > 64 or not _MODEL_ALIAS_RE.match(alias):
+            skipped.append({"model": model, "reason": "no valid alias"})
+            continue
+        definition_id = uuid.uuid4().hex
+        storage.create_model_definition(
+            definition_id=definition_id,
+            alias=alias,
+            model=model,
+            provider="openai-compatible",
+            base_url=base_url,
+            api_key=key,
+            context_window=context_window,
+            max_concurrency=2,
+            capabilities=json.dumps(_subscription_capabilities(backend)),
+            enabled=True,
+            created_by=audit_uid,
+            temperature=None,
+            max_tokens=None,
+            reasoning_effort=None,
+            surface_persisted_reasoning=True,
+            replay_reasoning_to_model=backend == "chatgpt",
+            auth_mode="static",
+            obo_audience="",
+            obo_scopes="",
+        )
+        record_audit(
+            storage,
+            audit_uid,
+            "model_definition.create",
+            "model_definition",
+            definition_id,
+            {"alias": alias, "source": f"subscriptions.{backend}"},
+            ip,
+        )
+        aliases.add(alias)
+        existing[model] = alias
+        created.append(alias)
+    return created, skipped
+
+
+async def _reload_models_everywhere(app: Any) -> None:
+    """The Sync-to-Nodes sequence (admin_model_reload) without a request."""
+    from types import SimpleNamespace
+
+    storage = getattr(app.state, "auth_storage", None)
+    shim = SimpleNamespace(app=app)  # the helpers below only read .app.state
+    await asyncio.to_thread(_refresh_coord_registry, app.state, storage)
+    config_store = getattr(app.state, "config_store", None)
+    if config_store:
+        config_store.reload()
+    await asyncio.to_thread(_maybe_bootstrap_coord_subsystem, app, storage)
+    _emit_models_changed(shim)  # type: ignore[arg-type]
+    await _notify_nodes_model_reload(shim)  # type: ignore[arg-type]
+    await _publish_config_change(shim)  # type: ignore[arg-type]
+
+
+async def _subscriptions_sync_once(app: Any) -> list[str]:
+    """Add models the signed-in subscriptions offer that aren't defined yet."""
+    cs = getattr(app.state, "config_store", None)
+    storage = getattr(app.state, "auth_storage", None)
+    if cs is None or storage is None or not cs.get("subscriptions.auto_sync"):
+        return []
+    status, models = await _bridge_call(app.state, "GET", "/admin/models")
+    if status != 200 or not isinstance(models, dict):
+        log.warning("subscriptions.sync_failed: %s", _bridge_error_text(models, status))
+        return []
+    created: list[str] = []
+    for backend in _SUBSCRIPTION_BACKENDS:
+        ids = [m["id"] for m in models.get(backend) or [] if isinstance(m, dict) and m.get("id")]
+        if ids:
+            new, _ = await asyncio.to_thread(
+                _create_subscription_definitions,
+                storage,
+                app.state,
+                backend,
+                ids,
+                "subscriptions-sync",
+                "",
+            )
+            created.extend(new)
+    if created:
+        log.info("subscriptions.sync_added: %s", ", ".join(created))
+        await _reload_models_everywhere(app)
+    return created
+
+
+async def _subscriptions_sync_loop(app: Any) -> None:
+    while True:
+        await asyncio.sleep(_SUBSCRIPTION_SYNC_INTERVAL_S)
+        try:
+            await _subscriptions_sync_once(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("subscriptions.sync_failed", exc_info=True)
+
+
+def _subscriptions_guard(request: Request) -> tuple[Any, JSONResponse | None]:
+    from turnstone.core.auth import require_permission
+    from turnstone.core.web_helpers import require_storage_or_503
+
+    storage, err = require_storage_or_503(request)
+    if err:
+        return None, err
+    err = require_permission(request, "admin.models")
+    if err:
+        return None, err
+    return storage, None
+
+
+def _bridge_response(status: int, data: Any) -> JSONResponse:
+    if status == 200:
+        return JSONResponse(data)
+    return JSONResponse({"error": _bridge_error_text(data, status)}, status_code=status or 502)
+
+
+async def admin_subscriptions_status(request: Request) -> JSONResponse:
+    """GET /v1/api/admin/subscriptions — sign-in state and available models."""
+    storage, err = _subscriptions_guard(request)
+    if err:
+        return err
+    url, key = _subscription_settings(request.app.state)
+    cs = getattr(request.app.state, "config_store", None)
+    out: dict[str, Any] = {
+        "configured": bool(url and key),
+        "bridge_url": url,
+        "auto_sync": bool(cs.get("subscriptions.auto_sync")) if cs else False,
+    }
+    if not out["configured"]:
+        return JSONResponse(out)
+    refresh = "?refresh=1" if request.query_params.get("refresh") == "1" else ""
+    status, state = await _bridge_call(request.app.state, "GET", "/admin/status" + refresh)
+    if status != 200:
+        out["error"] = _bridge_error_text(state, status)
+        return JSONResponse(out)
+    mstatus, models = await _bridge_call(request.app.state, "GET", "/admin/models")
+    existing = await asyncio.to_thread(_subscription_existing, storage, url + "/v1")
+    for backend in _SUBSCRIPTION_BACKENDS:
+        entries = []
+        if mstatus == 200 and isinstance(models, dict):
+            for m in models.get(backend) or []:
+                if isinstance(m, dict) and m.get("id"):
+                    entries.append({**m, "alias": existing.get(m["id"])})
+        out[backend] = {**(state.get(backend) or {}), "models": entries}
+    if mstatus != 200:
+        out["models_error"] = _bridge_error_text(models, mstatus)
+    return JSONResponse(out)
+
+
+async def admin_subscriptions_chatgpt_login_start(request: Request) -> JSONResponse:
+    """POST /v1/api/admin/subscriptions/chatgpt/login/start — get the OpenAI sign-in URL."""
+    _, err = _subscriptions_guard(request)
+    if err:
+        return err
+    return _bridge_response(
+        *await _bridge_call(request.app.state, "POST", "/admin/chatgpt/login/start", {})
+    )
+
+
+async def admin_subscriptions_chatgpt_login_finish(request: Request) -> JSONResponse:
+    """POST /v1/api/admin/subscriptions/chatgpt/login/finish — {"redirect_url": ...}."""
+    from turnstone.core.audit import record_audit
+    from turnstone.core.web_helpers import read_json_or_400
+
+    storage, err = _subscriptions_guard(request)
+    if err:
+        return err
+    body = await read_json_or_400(request)
+    if isinstance(body, JSONResponse):
+        return body
+    redirect_url = body.get("redirect_url") if isinstance(body, dict) else None
+    if not isinstance(redirect_url, str) or not redirect_url.strip():
+        return JSONResponse({"error": "redirect_url is required"}, status_code=400)
+    status, data = await _bridge_call(
+        request.app.state,
+        "POST",
+        "/admin/chatgpt/login/finish",
+        {"redirect_url": redirect_url.strip()},
+    )
+    if status == 200:
+        audit_uid, ip = _audit_context(request)
+        record_audit(
+            storage, audit_uid, "subscriptions.chatgpt.sign_in", "subscription", "chatgpt", {}, ip
+        )
+    return _bridge_response(status, data)
+
+
+async def admin_subscriptions_chatgpt_logout(request: Request) -> JSONResponse:
+    """POST /v1/api/admin/subscriptions/chatgpt/logout — revoke and forget the ChatGPT sign-in."""
+    from turnstone.core.audit import record_audit
+
+    storage, err = _subscriptions_guard(request)
+    if err:
+        return err
+    status, data = await _bridge_call(request.app.state, "POST", "/admin/chatgpt/logout", {})
+    if status == 200:
+        audit_uid, ip = _audit_context(request)
+        record_audit(
+            storage, audit_uid, "subscriptions.chatgpt.sign_out", "subscription", "chatgpt", {}, ip
+        )
+    return _bridge_response(status, data)
+
+
+async def admin_subscriptions_add_models(request: Request) -> JSONResponse:
+    """POST /v1/api/admin/subscriptions/models — {"backend": "chatgpt"|"claude", "models": [...] | "all"}."""
+    from turnstone.core.web_helpers import read_json_or_400
+
+    storage, err = _subscriptions_guard(request)
+    if err:
+        return err
+    body = await read_json_or_400(request)
+    if isinstance(body, JSONResponse):
+        return body
+    backend = body.get("backend") if isinstance(body, dict) else None
+    if backend not in _SUBSCRIPTION_BACKENDS:
+        return JSONResponse({"error": "backend must be 'chatgpt' or 'claude'"}, status_code=400)
+    status, models = await _bridge_call(request.app.state, "GET", "/admin/models")
+    if status != 200 or not isinstance(models, dict):
+        return _bridge_response(status, models)
+    offered = [m["id"] for m in models.get(backend) or [] if isinstance(m, dict) and m.get("id")]
+    wanted = body.get("models")
+    if wanted == "all":
+        chosen = offered
+    elif isinstance(wanted, list) and all(isinstance(m, str) for m in wanted):
+        unknown = [m for m in wanted if m not in offered]
+        if unknown:
+            return JSONResponse(
+                {"error": f"not offered by the {backend} subscription: {', '.join(unknown)}"},
+                status_code=400,
+            )
+        chosen = wanted
+    else:
+        return JSONResponse(
+            {"error": 'models must be a list of model ids or "all"'}, status_code=400
+        )
+    audit_uid, ip = _audit_context(request)
+    created, skipped = await asyncio.to_thread(
+        _create_subscription_definitions, storage, request.app.state, backend, chosen, audit_uid, ip
+    )
+    if created:
+        await _reload_models_everywhere(request.app)
+    return JSONResponse({"created": created, "skipped": skipped})
+
+
 def _global_rerank_instruction(app_state: Any) -> str:
     """The global rerank query instruction (stored setting -> config.toml/env).
 
@@ -18980,6 +19339,28 @@ def create_app(
                         "/api/admin/model-definitions/{definition_id}",
                         admin_delete_model_definition,
                         methods=["DELETE"],
+                    ),
+                    # System: Subscriptions (subscription bridge sidecar)
+                    Route("/api/admin/subscriptions", admin_subscriptions_status),
+                    Route(
+                        "/api/admin/subscriptions/chatgpt/login/start",
+                        admin_subscriptions_chatgpt_login_start,
+                        methods=["POST"],
+                    ),
+                    Route(
+                        "/api/admin/subscriptions/chatgpt/login/finish",
+                        admin_subscriptions_chatgpt_login_finish,
+                        methods=["POST"],
+                    ),
+                    Route(
+                        "/api/admin/subscriptions/chatgpt/logout",
+                        admin_subscriptions_chatgpt_logout,
+                        methods=["POST"],
+                    ),
+                    Route(
+                        "/api/admin/subscriptions/models",
+                        admin_subscriptions_add_models,
+                        methods=["POST"],
                     ),
                     Route("/api/admin/model-capabilities", admin_model_capabilities),
                     Route(

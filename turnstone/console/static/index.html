@@ -1246,6 +1246,44 @@
                 >
                   Roles
                 </button>
+                <button
+                  id="models-tab-subscriptions"
+                  class="admin-subtab-btn"
+                  role="tab"
+                  aria-selected="false"
+                  aria-controls="models-subscriptions-section"
+                  tabindex="-1"
+                  data-section="models-subscriptions"
+                  onclick="switchModelsSection('models-subscriptions')"
+                >
+                  Subscriptions
+                </button>
+              </div>
+
+              <!-- Subscriptions section (turnstone-subscription-bridge) -->
+              <div
+                id="models-subscriptions-section"
+                class="models-section"
+                role="tabpanel"
+                aria-labelledby="models-tab-subscriptions"
+                style="display: none"
+              >
+                <div class="admin-toolbar" style="margin-bottom: 12px">
+                  <span style="font-size: 13px; color: var(--fg-dim)"
+                    >Use your own ChatGPT plan or Claude subscription instead of
+                    API credit, through the subscription bridge</span
+                  >
+                  <button
+                    id="subs-refresh-btn"
+                    class="admin-action-btn admin-action-btn-ghost"
+                    onclick="loadSubscriptions(true)"
+                  >
+                    Check again
+                  </button>
+                </div>
+                <div id="subs-content" aria-live="polite">
+                  <div class="dashboard-empty">Loading...</div>
+                </div>
               </div>
 
               <!-- Models list section -->
