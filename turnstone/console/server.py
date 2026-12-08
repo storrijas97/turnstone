@@ -16060,9 +16060,10 @@ def _subscription_alias(backend: str, model: str) -> str:
     return f"{base}-chatgpt" if backend == "chatgpt" else f"{base}-subscription"
 
 
-def _subscription_capabilities(backend: str) -> dict[str, Any]:
+def _subscription_capabilities(backend: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Capabilities for a bridge model; *meta* is the bridge's row for it (``supports_effort``)."""
     caps: dict[str, Any] = {
-        "supports_effort": True,
+        "supports_effort": bool((meta or {}).get("supports_effort", True)),
         "supports_vision": True,
         "supports_web_search": False,
         "supports_audio_input": False,
@@ -16085,9 +16086,18 @@ def _subscription_existing(storage: Any, base_url: str) -> dict[str, str]:
 
 
 def _create_subscription_definitions(
-    storage: Any, app_state: Any, backend: str, models: list[str], audit_uid: str, ip: str
+    storage: Any,
+    app_state: Any,
+    backend: str,
+    models: list[str],
+    audit_uid: str,
+    ip: str,
+    meta: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[dict[str, str]]]:
-    """Create model definitions for *models* (ids the bridge offers). Blocking."""
+    """Create model definitions for *models* (ids the bridge offers). Blocking.
+
+    *meta* maps a model id to the bridge's row for it (capability hints).
+    """
     import uuid
 
     from turnstone.core.audit import record_audit
@@ -16122,7 +16132,7 @@ def _create_subscription_definitions(
             api_key=key,
             context_window=context_window,
             max_concurrency=2,
-            capabilities=json.dumps(_subscription_capabilities(backend)),
+            capabilities=json.dumps(_subscription_capabilities(backend, (meta or {}).get(model))),
             enabled=True,
             created_by=audit_uid,
             temperature=None,
@@ -16177,16 +16187,19 @@ async def _subscriptions_sync_once(app: Any) -> list[str]:
         return []
     created: list[str] = []
     for backend in _SUBSCRIPTION_BACKENDS:
-        ids = [m["id"] for m in models.get(backend) or [] if isinstance(m, dict) and m.get("id")]
-        if ids:
+        rows = {
+            m["id"]: m for m in models.get(backend) or [] if isinstance(m, dict) and m.get("id")
+        }
+        if rows:
             new, _ = await asyncio.to_thread(
                 _create_subscription_definitions,
                 storage,
                 app.state,
                 backend,
-                ids,
+                list(rows),
                 "subscriptions-sync",
                 "",
+                rows,
             )
             created.extend(new)
     if created:
@@ -16328,7 +16341,8 @@ async def admin_subscriptions_add_models(request: Request) -> JSONResponse:
     status, models = await _bridge_call(request.app.state, "GET", "/admin/models")
     if status != 200 or not isinstance(models, dict):
         return _bridge_response(status, models)
-    offered = [m["id"] for m in models.get(backend) or [] if isinstance(m, dict) and m.get("id")]
+    rows = {m["id"]: m for m in models.get(backend) or [] if isinstance(m, dict) and m.get("id")}
+    offered = list(rows)
     wanted = body.get("models")
     if wanted == "all":
         chosen = offered
@@ -16346,7 +16360,14 @@ async def admin_subscriptions_add_models(request: Request) -> JSONResponse:
         )
     audit_uid, ip = _audit_context(request)
     created, skipped = await asyncio.to_thread(
-        _create_subscription_definitions, storage, request.app.state, backend, chosen, audit_uid, ip
+        _create_subscription_definitions,
+        storage,
+        request.app.state,
+        backend,
+        chosen,
+        audit_uid,
+        ip,
+        rows,
     )
     if created:
         await _reload_models_everywhere(request.app)

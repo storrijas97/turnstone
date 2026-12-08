@@ -7398,12 +7398,31 @@ function _subsModelList(backend, info) {
       }),
     ];
   }
-  const list = _subsEl("div", {
-    style:
-      "display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); " +
-      "gap: 4px 16px; margin-top: 10px",
-  });
+  // Rows may carry a "group" (Claude families: Opus, Sonnet, ...); keep the
+  // bridge's order and start a labelled grid for each new group.
+  const list = _subsEl("div", { style: "margin-top: 10px" });
+  let grid = null;
+  let currentGroup;
   models.forEach(function (m) {
+    const group = m.group || "";
+    if (grid === null || group !== currentGroup) {
+      currentGroup = group;
+      if (group) {
+        list.appendChild(
+          _subsEl("div", {
+            class: "admin-field-heading",
+            style: "margin: 10px 0 4px",
+            text: group,
+          }),
+        );
+      }
+      grid = _subsEl("div", {
+        style:
+          "display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); " +
+          "gap: 4px 16px",
+      });
+      list.appendChild(grid);
+    }
     const cb = _subsEl("input", {
       type: "checkbox",
       "data-subs-backend": backend,
@@ -7413,7 +7432,7 @@ function _subsModelList(backend, info) {
       cb.checked = true;
       cb.disabled = true;
     }
-    list.appendChild(
+    grid.appendChild(
       _subsEl(
         "label",
         {
@@ -7429,6 +7448,12 @@ function _subsModelList(backend, info) {
                 "color: var(--fg-dim); font-family: var(--font-mono); font-size: 11px",
               text: m.alias ? "  added as " + m.alias : "  " + m.id,
             }),
+            m.note
+              ? _subsEl("div", {
+                  style: "color: var(--caution); font-size: 11px",
+                  text: m.note,
+                })
+              : null,
           ]),
         ],
       ),
@@ -7467,6 +7492,24 @@ function _subsModelList(backend, info) {
             class: "admin-action-btn admin-action-btn-ghost",
             text: "Add all",
             onclick: function () {
+              const flagged = models.filter(function (m) {
+                return m.note && !m.alias;
+              });
+              if (
+                flagged.length &&
+                !confirm(
+                  "Add all includes " +
+                    flagged
+                      .map(function (m) {
+                        return m.label || m.id;
+                      })
+                      .join(", ") +
+                    ": " +
+                    flagged[0].note +
+                    ". Add them anyway?",
+                )
+              )
+                return;
               _subsAddModels(backend, "all");
             },
           }),
