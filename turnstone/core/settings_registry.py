@@ -1044,6 +1044,49 @@ def _build_registry() -> dict[str, SettingDef]:
             "this short (5 minutes default) to limit blast radius if the process "
             "is compromised; longer values reduce JWT re-mint frequency at minor risk.",
         ),
+        # -- subscriptions --------------------------------------------------
+        SettingDef(
+            "subscriptions.bridge_url",
+            "str",
+            "",
+            "Subscription bridge URL (empty = Subscriptions section off)",
+            "subscriptions",
+            help="Root URL of a turnstone-subscription-bridge sidecar, for example "
+            "http://subbridge:8080. The bridge lets one person use their own ChatGPT "
+            "plan or Claude subscription as models instead of API credit. The Models "
+            "tab's Subscriptions section signs in, shows status and adds the models.",
+        ),
+        SettingDef(
+            "subscriptions.bridge_api_key",
+            "str",
+            "",
+            "API key the bridge expects (its SUBBRIDGE_API_KEY)",
+            "subscriptions",
+            is_secret=True,
+            help="Shared secret sent to the bridge on every call, and stored as the API "
+            "key of the model definitions the Subscriptions section creates.",
+        ),
+        SettingDef(
+            "subscriptions.auto_sync",
+            "bool",
+            False,
+            "Add new subscription models automatically",
+            "subscriptions",
+            help="When on, the console checks the bridge every hour and adds any model "
+            "your signed-in subscriptions offer that isn't defined yet. Removed models "
+            "are never deleted automatically.",
+        ),
+        SettingDef(
+            "subscriptions.context_window",
+            "int",
+            200000,
+            "Context window for subscription model definitions",
+            "subscriptions",
+            min_value=0,
+            help="Context window stored on the model definitions the Subscriptions "
+            "section creates. The plans don't publish their limits, so the default is "
+            "a conservative 200k tokens; edit a definition to change one model.",
+        ),
     ]
     return {d.key: d for d in defs}
 
