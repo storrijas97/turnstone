@@ -664,6 +664,7 @@ class FilesystemHandlers:
     content: Handler
     resolve: Handler
     upload: Handler
+    archive: Handler | None = None
 
 
 @dataclass(frozen=True)
@@ -841,6 +842,8 @@ def register_session_routes(
         routes.append(Route(f"{p}/{{ws_id}}/files/content", fs.content, methods=["GET"]))
         routes.append(Route(f"{p}/{{ws_id}}/files/resolve", fs.resolve, methods=["GET"]))
         routes.append(Route(f"{p}/{{ws_id}}/files/upload", fs.upload, methods=["POST"]))
+        if fs.archive is not None:
+            routes.append(Route(f"{p}/{{ws_id}}/files/archive", fs.archive, methods=["GET"]))
 
     # --- Bare ``{ws_id}`` detail (GET) registers LAST so the verb-
     #     suffixed patterns above win for ``{ws_id}/...`` paths.

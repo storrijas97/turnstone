@@ -578,6 +578,29 @@ SERVER_ENDPOINTS: list[EndpointSpec] = [
         error_codes=[400, 403, 404, 409, 413, 503],
         tags=["Files"],
     ),
+    EndpointSpec(
+        "/v1/api/workstreams/{ws_id}/files/archive",
+        "GET",
+        "Download a workspace folder as a zip file",
+        description=(
+            "Requires files.read permission, write scope, and an accessible active local "
+            "interactive workstream. Zips the directory and everything below it into a "
+            "folder named after it; an empty path zips the whole selected root. Symlinks, "
+            "special files and unreadable entries are left out. Limited to 1 GiB of file "
+            "bytes and 20000 entries, with at most two archives prepared at once per node "
+            "(429 otherwise). With probe=1, returns the archive name, entry count and byte "
+            "total without building it, or the limit error."
+        ),
+        query_params=[
+            QueryParam("path", "Directory path relative to the selected root", default=""),
+            QueryParam(
+                "root", "Filesystem root", default="workspace", enum=["workspace", "data", "tmp"]
+            ),
+            QueryParam("probe", "Set to 1 to check the limits without building the archive"),
+        ],
+        error_codes=[400, 403, 404, 409, 413, 429, 503],
+        tags=["Files"],
+    ),
     FILES_UPLOAD_ENDPOINT,
     # --- Workstream attachments ---
     EndpointSpec(

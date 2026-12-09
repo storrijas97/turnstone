@@ -3731,12 +3731,59 @@ def _proxy_pass_headers(resp: httpx2.Response) -> dict[str, str]:
     return {h: resp.headers[h] for h in _PROXY_PASS_HEADERS if h in resp.headers}
 
 
+_ARCHIVE_PATH_RE = re.compile(r"(?:^|/)workstreams/[^/]+/files/archive\Z")
+# The node zips the whole folder before its first byte, so allow a long wait.
+_ARCHIVE_PROXY_TIMEOUT = httpx2.Timeout(connect=10, read=600, write=30, pool=30)
+
+
+async def _proxy_get_stream(request: Request, target: str) -> Response:
+    """Relay a folder download without holding the archive in console memory."""
+    client: httpx2.AsyncClient = request.app.state.proxy_client
+    upstream = client.build_request(
+        "GET", target, headers=_proxy_auth_headers(request), timeout=_ARCHIVE_PROXY_TIMEOUT
+    )
+    try:
+        resp = await client.send(upstream, stream=True)
+    except REQUEST_FAILURES as exc:
+        log.debug("Proxy GET stream error for %r: %s", target, exc)
+        return JSONResponse({"error": "Node unreachable"}, status_code=502)
+    headers = _proxy_pass_headers(resp)
+    media_type = resp.headers.get("content-type", "application/json")
+    if resp.status_code != 200:
+        try:
+            body = await resp.aread()
+        finally:
+            await resp.aclose()
+        return Response(
+            content=body, status_code=resp.status_code, media_type=media_type, headers=headers
+        )
+    if "content-length" in resp.headers and "content-encoding" not in resp.headers:
+        headers["content-length"] = resp.headers["content-length"]
+
+    async def body_stream() -> AsyncGenerator[bytes]:
+        try:
+            async for chunk in resp.aiter_bytes():
+                yield chunk
+        finally:
+            await resp.aclose()
+
+    return StreamingResponse(
+        body_stream(),
+        status_code=200,
+        media_type=media_type,
+        headers=headers,
+        background=BackgroundTask(resp.aclose),
+    )
+
+
 async def _proxy_get(request: Request, server_url: str, path: str) -> Response:
     """Forward a GET request to the target server."""
     client: httpx2.AsyncClient = request.app.state.proxy_client
     target = f"{server_url}/{path}"
     if request.url.query:
         target += f"?{request.url.query}"
+    if _ARCHIVE_PATH_RE.search(path) and request.query_params.get("probe") != "1":
+        return await _proxy_get_stream(request, target)
     try:
         resp = await client.get(target, headers=_proxy_auth_headers(request))
     except REQUEST_FAILURES as exc:

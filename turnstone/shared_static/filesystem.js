@@ -120,7 +120,70 @@ export function createFilesystemPane(extra, hostApi) {
     if (pane._dropOverlay) pane._dropOverlay.hidden = true;
   };
 
+  const folderLabel = () => pane._path.split("/").pop() ||
+    (pane._rootId === "workspace" ? "Workspace" : "/" + pane._rootId);
+
+  // The folder download follows the listed directory; it is offered only once
+  // a listing has loaded, like uploads.
+  const syncArchiveLink = () => {
+    const link = pane._archiveLink;
+    if (!link) return;
+    const ready = Boolean(pane._ctx) && pane._directoryReady && !pane._closed;
+    link.hidden = !ready;
+    if (!ready) {
+      pane._archiveUrl = null;
+      link.removeAttribute("href");
+      return;
+    }
+    pane._archiveUrl = filesUrl({ ...pane._ctx, rootId: pane._rootId }, "archive", pane._path);
+    link.setAttribute("href", pane._archiveUrl);
+    link.title = "Download " + folderLabel() + " as a .zip";
+    link.setAttribute("aria-label", link.title);
+  };
+
+  // Check the folder's limits first so a refusal is shown here rather than as
+  // a failed browser download; the browser then fetches the zip itself.
+  const downloadFolder = async (event) => {
+    event.preventDefault();
+    const url = pane._archiveUrl;
+    if (!url || pane._archiveBusy) return;
+    const label = folderLabel();
+    pane._archiveBusy = true;
+    pane._archiveLink.setAttribute("aria-disabled", "true");
+    pane._status.textContent = "Checking " + label + "…";
+    try {
+      const response = await authFetch(url + "&probe=1");
+      let data = null;
+      try {
+        data = await response.json();
+      } catch (_) { /* Proxy errors may not carry a JSON body. */ }
+      if (pane._closed) return;
+      if (!response.ok || !data) {
+        pane._status.textContent = data && typeof data.error === "string" && data.error.trim()
+          ? data.error.slice(0, 400)
+          : "Could not download this folder (" + response.status + ").";
+        return;
+      }
+      const name = typeof data.name === "string" ? data.name : label + ".zip";
+      const start = document.createElement("a");
+      start.href = url;
+      start.download = name;
+      start.hidden = true;
+      document.body.append(start);
+      start.click();
+      start.remove();
+      pane._status.textContent = "Zipping " + name + " (" + data.entries + " entries, " +
+        fileSize(data.bytes) + "). The download starts when it is ready.";
+    } catch (_) {
+      if (!pane._closed) pane._status.textContent = "Could not check this folder. Check the connection and try again.";
+    } finally {
+      pane._archiveBusy = false;
+      if (pane._archiveLink) pane._archiveLink.removeAttribute("aria-disabled");
+    }
+  };
+
   const syncUploadControls = () => {
+    syncArchiveLink();
     if (!pane._uploadButton) return;
     const permitted = uploadPermission();
     pane._uploadButton.hidden = !permitted;
@@ -563,7 +626,14 @@ export function createFilesystemPane(extra, hostApi) {
       pane._pickerDestination = uploadDestination();
       pane._uploadInput.click();
     });
-    controls.append(rootChoice, pane._uploadButton, refresh, pane._uploadInput);
+    pane._archiveLink = fileElement("a", "filesystem-action filesystem-archive", "↓ Folder");
+    pane._archiveLink.hidden = true;
+    pane._archiveLink.addEventListener("click", downloadFolder);
+    // Keep the actions together at the end of the row so a narrow pane wraps
+    // the group, not a lone button.
+    const actions = fileElement("div", "filesystem-actions");
+    actions.append(pane._uploadButton, pane._archiveLink, refresh);
+    controls.append(rootChoice, actions, pane._uploadInput);
     const address = fileElement("div", "filesystem-address");
     // The node prefix stays outside the scrolling breadcrumbs so a deep path
     // cannot push it out of view.

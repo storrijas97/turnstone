@@ -14,12 +14,17 @@ import os
 import re
 import secrets
 import stat
+import tempfile
+import threading
+import time
+import zipfile
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 from urllib.parse import quote
 
-from starlette.responses import JSONResponse, Response
+from starlette.background import BackgroundTask
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from turnstone.core.auth import require_permission
 from turnstone.core.config import get_workspace_dir
@@ -29,10 +34,11 @@ from turnstone.core.preview import (
     resolve_preview_kind,
     transcode_text,
 )
+from turnstone.core.web_helpers import latin1_safe_filename
 from turnstone.core.workstream import WorkstreamKind
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable, Callable, Iterator
+    from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 
     from starlette.requests import Request
 
@@ -42,6 +48,11 @@ DIRECTORY_ENTRY_CAP = 1000
 DOWNLOAD_SIZE_CAP = 64 * 1024 * 1024
 UPLOAD_SIZE_CAP = 64 * 1024 * 1024
 TEXT_PREVIEW_SIZE_CAP = 2 * 1024 * 1024
+# A folder download is zipped on the node before it is sent, so bound the
+# bytes read, the entries written and the number built at once.
+ARCHIVE_SIZE_CAP = 1024 * 1024 * 1024
+ARCHIVE_ENTRY_CAP = 20000
+_ARCHIVE_SLOTS = threading.BoundedSemaphore(2)
 _SNIFF_SIZE = 8192
 _FIXED_ROOTS = {"data": "/data", "tmp": "/tmp"}
 _UPLOAD_TEMP_RE = re.compile(r"\.file-upload-[0-9a-f]{32}\Z")
@@ -360,6 +371,145 @@ def read_file(
     return data, mime, path.rsplit("/", 1)[-1]
 
 
+def _archivable(name: str) -> bool:
+    # Undecodable Unix names cannot be stored portably; upload staging files
+    # are never exposed.
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return not _UPLOAD_TEMP_RE.fullmatch(name)
+
+
+def _archive_name(path: str, root: Path, root_id: str) -> str:
+    name = path.rsplit("/", 1)[-1] if path else root.name
+    return name or root_id
+
+
+def _archive_limits(entries: int, total: int) -> None:
+    if entries > ARCHIVE_ENTRY_CAP:
+        raise FilesystemError(
+            f"Folder has more than {ARCHIVE_ENTRY_CAP:,} entries; download a subfolder instead",
+            413,
+        )
+    if total > ARCHIVE_SIZE_CAP:
+        raise FilesystemError(
+            f"Folder exceeds the {ARCHIVE_SIZE_CAP // 1024 // 1024 // 1024} GiB folder download "
+            "limit; download a subfolder instead",
+            413,
+        )
+
+
+def scan_archive(raw_path: str, *, root_id: str = "workspace") -> dict[str, Any]:
+    """Count what a folder download would hold, without reading file bytes."""
+    path, root = _path(raw_path), _root(root_id)
+    entries = total = 0
+    with _open_path(root, path, directory=True) as fd:
+        # fwalk descends with descriptors and, without follow_symlinks, never
+        # enters a linked directory, so the walk stays inside the root.
+        for _dirpath, dirnames, filenames, dir_fd in os.fwalk(
+            ".", dir_fd=fd, follow_symlinks=False
+        ):
+            dirnames[:] = [d for d in dirnames if _archivable(d)]
+            entries += 1
+            for name in filenames:
+                if not _archivable(name):
+                    continue
+                try:
+                    info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    entries += 1
+                    total += info.st_size
+            _archive_limits(entries, total)
+    return {"name": _archive_name(path, root, root_id) + ".zip", "entries": entries, "bytes": total}
+
+
+def _zip_time(mtime: float) -> tuple[int, int, int, int, int, int]:
+    # ZIP stores local times from 1980 through 2107.
+    t = time.localtime(min(max(mtime, 315576000), 4354819199))
+    return (t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
+
+
+def build_archive(raw_path: str, *, root_id: str = "workspace") -> tuple[BinaryIO, str, int]:
+    """Zip a directory into an anonymous temporary file.
+
+    Symlinks, special files and unreadable entries are left out, as in the
+    listing. Each file contributes at most the size it had when opened, so a
+    file growing during the walk cannot push the archive past the limits.
+    Returns the open file positioned at its start, the download name and its
+    length; the caller closes it.
+    """
+    if not _ARCHIVE_SLOTS.acquire(blocking=False):
+        raise FilesystemError("Another folder download is being prepared; try again shortly", 429)
+    out: BinaryIO = tempfile.TemporaryFile()  # noqa: SIM115 - returned to the caller
+    try:
+        path, root = _path(raw_path), _root(root_id)
+        top = _archive_name(path, root, root_id)
+        scan_archive(raw_path, root_id=root_id)
+        entries = total = 0
+        with (
+            _open_path(root, path, directory=True) as fd,
+            zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf,
+        ):
+            for dirpath, dirnames, filenames, dir_fd in os.fwalk(
+                ".", dir_fd=fd, follow_symlinks=False
+            ):
+                dirnames[:] = sorted(d for d in dirnames if _archivable(d))
+                rel = dirpath[2:] if dirpath.startswith("./") else ""
+                base = top + "/" + rel + "/" if rel else top + "/"
+                entries += 1
+                _archive_limits(entries, total)
+                folder = zipfile.ZipInfo(base, _zip_time(os.fstat(dir_fd).st_mtime))
+                folder.external_attr = (0o40755 << 16) | 0x10
+                zf.writestr(folder, b"")
+                for name in sorted(filenames):
+                    if not _archivable(name):
+                        continue
+                    try:
+                        file_fd = os.open(
+                            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd
+                        )
+                    except OSError:
+                        continue
+                    try:
+                        info = os.fstat(file_fd)
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
+                        entries += 1
+                        total += info.st_size
+                        _archive_limits(entries, total)
+                        member = zipfile.ZipInfo(base + name, _zip_time(info.st_mtime))
+                        member.external_attr = (info.st_mode & 0xFFFF) << 16
+                        member.compress_type = zipfile.ZIP_DEFLATED
+                        remaining = info.st_size
+                        with zf.open(member, "w") as dest:
+                            while remaining > 0:
+                                chunk = os.read(file_fd, min(1024 * 1024, remaining))
+                                if not chunk:
+                                    break
+                                dest.write(chunk)
+                                remaining -= len(chunk)
+                    except OSError:
+                        # The member may be partly written; the archive stays
+                        # valid, holding whatever could be read.
+                        continue
+                    finally:
+                        os.close(file_fd)
+        length = out.seek(0, os.SEEK_END)
+        out.seek(0)
+        return out, top + ".zip", length
+    except OSError as exc:
+        out.close()
+        raise _os_error(exc) from exc
+    except BaseException:
+        out.close()
+        raise
+    finally:
+        _ARCHIVE_SLOTS.release()
+
+
 def read_text_preview(
     raw_path: str, *, limit: int, root_id: str = "workspace"
 ) -> tuple[bytes, str, str, dict[str, str]]:
@@ -550,6 +700,41 @@ def make_filesystem_handlers(cfg: SessionEndpointConfig) -> FilesystemHandlers:
     async def content(request: Request) -> Response:
         return await serve(request, preview=False)
 
+    async def archive(request: Request) -> Response:
+        err = await gate(request)
+        if err is not None:
+            return err
+        path = request.query_params.get("path", "")
+        root_id = request.query_params.get("root", "workspace")
+        try:
+            if request.query_params.get("probe") == "1":
+                result = await asyncio.to_thread(scan_archive, path, root_id=root_id)
+                return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+            out, filename, length = await asyncio.to_thread(build_archive, path, root_id=root_id)
+        except FilesystemError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status)
+
+        async def chunks() -> AsyncIterator[bytes]:
+            try:
+                while chunk := await asyncio.to_thread(out.read, 1024 * 1024):
+                    yield chunk
+            finally:
+                out.close()
+
+        return StreamingResponse(
+            chunks(),
+            media_type="application/zip",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Content-Disposition": f'attachment; filename="{latin1_safe_filename(filename)}"',
+                "Cache-Control": "private, no-store",
+                "Content-Length": str(length),
+            },
+            # Also closes the file when the client leaves before the body starts.
+            background=BackgroundTask(out.close),
+        )
+
     async def resolve(request: Request) -> Response:
         err = await gate(request)
         if err is not None:
@@ -585,5 +770,10 @@ def make_filesystem_handlers(cfg: SessionEndpointConfig) -> FilesystemHandlers:
             return JSONResponse(body, status_code=exc.status)
 
     return FilesystemHandlers(
-        list=listing, preview=preview, content=content, resolve=resolve, upload=upload
+        list=listing,
+        preview=preview,
+        content=content,
+        resolve=resolve,
+        upload=upload,
+        archive=archive,
     )

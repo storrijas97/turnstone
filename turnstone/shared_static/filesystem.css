@@ -96,6 +96,15 @@
   cursor: pointer;
 }
 .filesystem-action:disabled { opacity: .45; cursor: default; }
+.filesystem-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
+}
+a.filesystem-action { display: inline-block; text-decoration: none; }
+a.filesystem-action[aria-disabled="true"] { opacity: .45; cursor: progress; }
 .filesystem-action.filesystem-crumb {
   padding: 2px 4px;
   border-color: transparent;
